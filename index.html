@@ -1,6 +1,19 @@
 <!DOCTYPE html>
 <html lang="ko">
 <head>
+  <script>
+    // 개발용 안내 경고(Tailwind CDN / Babel) 숨김 - 동작에는 영향 없음
+    (function () {
+      var w = console.warn;
+      console.warn = function () {
+        var m = String(arguments[0] || '');
+        if (m.indexOf('cdn.tailwindcss.com should not be used in production') > -1 ||
+            m.indexOf('in-browser Babel transformer') > -1) return;
+        return w.apply(console, arguments);
+      };
+    })();
+  </script>
+
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>영파여자중학교 방송요청 시스템</title>
@@ -49,17 +62,18 @@
   <div id="root"></div>
 
   <script type="text/babel" data-type="module">
-    import React, { useState, useEffect, useMemo, useRef } from 'react';
+    import React, { useState, useEffect, useMemo, useRef, createContext, useContext } from 'react';
     import { createRoot } from 'react-dom/client';
     import {
       Calendar as CalendarIcon, Clock, Video, Mic, Users, MapPin, FileText,
       Send, Bell, Settings, LogOut, Trash2, CheckCircle, AlertCircle, X,
       Shield, Key, ChevronLeft, ChevronRight, Pencil, Search, Download,
-      Phone, Save, Info, Megaphone, Mail
+      Phone, Save, Info, Megaphone, Mail, Paperclip, ArrowUp, ArrowDown, Plus,
+      RotateCcw, ChevronDown, ChevronUp, Upload
     } from 'lucide-react';
     import { initializeApp } from 'firebase/app';
     import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-    import { getFirestore, collection, doc, setDoc, onSnapshot, addDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+    import { getFirestore, collection, doc, setDoc, getDoc, onSnapshot, addDoc, updateDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 
     // ==========================================
     // Firebase 설정
@@ -88,21 +102,8 @@
     // ==========================================
     // 공통 상수 / 유틸
     // ==========================================
-    const departmentOptions = ['교무기획부', '미래교육연구부', '생활안전부', '진로진학교육부', '학생통합지원부', '기타'];
-    const equipmentOptions = ['마이크', '컴퓨터 (PC)', '학생의자', '빔프로젝터', '스피커', '기타'];
-    const broadcastTypes = ['동영상 시청', '강사 강의', '천장스피커만 사용', '행사 생중계(방송실에서 카메라 사용)', '기타'];
     const STATUSES = ['대기중', '승인됨', '완료', '반려'];
     const DOW = ['일', '월', '화', '수', '목', '금', '토'];
-
-    const emptyForm = {
-      broadcastDate: '', startTime: '', endTime: '', content: '',
-      department: '교무기획부', customDepartment: '',
-      requester: '', contact: '', audience: '', location: '',
-      broadcastType: '동영상 시청', customBroadcastType: '',
-      equipment: [], scriptType: '필요없음', customScript: '',
-      materialLink: '', fileDescription: '', remarks: ''
-    };
-    const formKeys = Object.keys(emptyForm).filter(k => k !== 'customDepartment' && k !== 'customBroadcastType');
 
     const pad = n => String(n).padStart(2, '0');
     const toYMD = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -120,37 +121,248 @@
       const d = ts?.toDate?.();
       return d ? `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}` : '';
     };
+    const fmtSize = n => n < 1024 ? `${n}B` : n < 1048576 ? `${Math.round(n / 1024)}KB` : `${(n / 1048576).toFixed(1)}MB`;
 
-    const toFormState = (r) => {
-      const f = { ...emptyForm };
-      formKeys.forEach(k => { if (r[k] !== undefined) f[k] = r[k]; });
-      f.equipment = r.equipment || [];
-      if (!departmentOptions.includes(r.department)) { f.department = '기타'; f.customDepartment = r.department || ''; }
-      if (!broadcastTypes.includes(r.broadcastType)) { f.broadcastType = '기타'; f.customBroadcastType = r.broadcastType || ''; }
+    // ==========================================
+    // 신청서 항목 설정 (관리자 설정에서 제목·형태·선택지 등을 수정)
+    // ==========================================
+    const OTHER = '기타';
+    const FLEX = ['text', 'textarea', 'select', 'radio', 'multi'];
+    const TYPE_LABEL = {
+      text: '한 줄 입력', textarea: '여러 줄 입력', select: '콤보박스(드롭다운)',
+      radio: '선택형 (하나 고르기)', multi: '선택형 (여러 개 고르기)',
+      date: '날짜 (고정)', time: '시간 (고정)', script: '멘트 선택 (고정)', links: '링크 목록 (고정)', file: '파일 첨부 (고정)'
+    };
+    const SPAN_LABEL = { 1: '좁게 (1/4)', 2: '절반 (2/4)', 3: '넓게 (3/4)', 4: '전체 (4/4)' };
+    const MAX_CHUNK = 700000; // Firestore 문서 하나에 넣는 파일 조각 크기(글자 수)
+
+    const baseField = {
+      enabled: true, required: false, span: 1, options: [], allowOther: false,
+      placeholder: '', otherPlaceholder: '직접 입력', custom: false, core: false, types: FLEX
+    };
+    const DEFAULT_FIELDS = [
+      { key: 'broadcastDate', label: '방송일', type: 'date', required: true, core: true, types: ['date'] },
+      { key: 'startTime', label: '시작 시간', type: 'time', required: true, core: true, types: ['time'] },
+      { key: 'endTime', label: '종료 예정 시간', type: 'time', required: true, core: true, types: ['time'] },
+      { key: 'department', label: '의뢰 부서', type: 'select', allowOther: true, otherPlaceholder: '부서명 직접 입력',
+        options: ['교무기획부', '미래교육연구부', '생활안전부', '진로진학교육부', '학생통합지원부'] },
+      { key: 'requester', label: '담당자 (성함)', type: 'text', required: true, core: true, placeholder: '홍길동 선생님', types: ['text'] },
+      { key: 'audience', label: '방송 대상', type: 'select', allowOther: true, otherPlaceholder: '대상 직접 입력 (예: 1학년 3~5반)',
+        options: ['전교생', '1학년', '2학년', '3학년'] },
+      { key: 'location', label: '장소', type: 'text', placeholder: '예: 시청각실, 각 반 교실' },
+      { key: 'broadcastType', label: '방송 형태', type: 'select', allowOther: true, otherPlaceholder: '방송 형태 직접 입력',
+        options: ['동영상 시청', '강사 강의', '천장스피커만 사용', '행사 생중계(방송실에서 카메라 사용)', '영상 촬영 협조'] },
+      { key: 'content', label: '방송 내용 (목적)', type: 'textarea', required: true, core: true, span: 2,
+        placeholder: '예: 학부모 총회 실시간 중계, 2학년 영어 듣기평가', types: ['textarea', 'text'] },
+      { key: 'scriptType', label: '아나운서 멘트', type: 'script', types: ['script'] },
+      { key: 'contact', label: '연락처 (내선/휴대폰)', type: 'text', enabled: false, placeholder: '내선 123' },
+      { key: 'fileDescription', label: '기타 자료/파일 설명', type: 'text', placeholder: '예: USB로 PPT 전달 예정' },
+      { key: 'equipment', label: '필요 준비물', type: 'multi', span: 2,
+        options: ['마이크', '컴퓨터 (PC)', '학생의자', '빔프로젝터', '스피커', '기타'] },
+      { key: 'materialLink', label: '자료 링크 (유튜브, 드라이브 등 · 여러 개는 한 줄에 하나씩)', type: 'links', span: 2, types: ['links'] },
+      { key: 'attachments', label: '파일 첨부', type: 'file', span: 2, maxMB: 5, maxCount: 3, types: ['file'] },
+      { key: 'remarks', label: '비고 (기타 요청/참고사항)', type: 'text', span: 2, placeholder: '추가로 전달할 요청사항이 있다면 적어주세요.' }
+    ].map(f => ({ ...baseField, ...f }));
+
+    const DEFAULT_CONFIG = {
+      siteTitle: '영파여자중학교 방송요청',
+      formTitle: '방송 협조 요청서',
+      formSubtitle: '필요한 내용을 입력하고 바로 제출해 주세요.',
+      fields: DEFAULT_FIELDS
+    };
+
+    function mergeField(d, s) {
+      const f = { ...d };
+      if (typeof s.label === 'string' && s.label.trim()) f.label = s.label;
+      ['placeholder', 'otherPlaceholder'].forEach(k => { if (typeof s[k] === 'string') f[k] = s[k]; });
+      ['enabled', 'required', 'allowOther'].forEach(k => { if (typeof s[k] === 'boolean') f[k] = s[k]; });
+      if ([1, 2, 3, 4].includes(s.span)) f.span = s.span;
+      if (Array.isArray(s.options)) f.options = s.options.map(String).filter(Boolean);
+      if (typeof s.type === 'string' && (d.types || FLEX).includes(s.type)) f.type = s.type;
+      if (Number.isFinite(s.maxMB)) f.maxMB = Math.min(10, Math.max(1, s.maxMB));
+      if (Number.isFinite(s.maxCount)) f.maxCount = Math.min(10, Math.max(1, s.maxCount));
+      if (f.core) { f.enabled = true; f.required = true; }
       return f;
-    };
-    const fromFormState = (f) => {
-      const out = {};
-      formKeys.forEach(k => { out[k] = f[k]; });
-      out.department = f.department === '기타' ? (f.customDepartment.trim() || '기타') : f.department;
-      out.broadcastType = f.broadcastType === '기타' ? (f.customBroadcastType.trim() || '기타') : f.broadcastType;
-      return out;
-    };
-    // 수정 내역 비교 (어떤 항목이 바뀌었는지)
-    const FIELD_LABELS = {
-      broadcastDate: '방송일', startTime: '시작 시간', endTime: '종료 시간', content: '방송 내용',
-      department: '의뢰 부서', requester: '담당자', contact: '연락처', audience: '방송 대상', location: '장소',
-      broadcastType: '방송 형태', equipment: '필요 준비물', scriptType: '아나운서 멘트', customScript: '멘트 내용',
-      materialLink: '자료 링크', fileDescription: '파일 설명', remarks: '비고'
-    };
-    const normVal = v => Array.isArray(v) ? [...v].sort().join('|') : String(v ?? '').trim();
-    const diffFields = (oldR, newD) => formKeys.filter(k => normVal(oldR[k]) !== normVal(newD[k])).map(k => FIELD_LABELS[k] || k);
+    }
+    function normalizeConfig(stored) {
+      const sf = Array.isArray(stored?.fields) ? stored.fields : [];
+      const defMap = new Map(DEFAULT_FIELDS.map(f => [f.key, f]));
+      const seen = new Set();
+      const fields = [];
+      sf.forEach(s => {
+        if (!s || !s.key || seen.has(s.key)) return;
+        const d = defMap.get(s.key);
+        if (d) { fields.push(mergeField(d, s)); seen.add(s.key); }
+        else if (s.custom) { fields.push(mergeField({ ...baseField, key: s.key, custom: true, label: '새 항목', type: 'text' }, s)); seen.add(s.key); }
+      });
+      DEFAULT_FIELDS.forEach(d => { if (!seen.has(d.key)) fields.push({ ...d }); });
+      return {
+        siteTitle: (typeof stored?.siteTitle === 'string' && stored.siteTitle.trim()) ? stored.siteTitle : DEFAULT_CONFIG.siteTitle,
+        formTitle: (typeof stored?.formTitle === 'string' && stored.formTitle.trim()) ? stored.formTitle : DEFAULT_CONFIG.formTitle,
+        formSubtitle: typeof stored?.formSubtitle === 'string' ? stored.formSubtitle : DEFAULT_CONFIG.formSubtitle,
+        fields
+      };
+    }
+    const PERSIST_KEYS = ['key', 'label', 'type', 'enabled', 'required', 'span', 'options', 'allowOther', 'placeholder', 'otherPlaceholder', 'maxMB', 'maxCount', 'custom'];
+    function persistableConfig(cfg) {
+      return {
+        siteTitle: cfg.siteTitle, formTitle: cfg.formTitle, formSubtitle: cfg.formSubtitle,
+        fields: cfg.fields.map(f => {
+          const o = {};
+          PERSIST_KEYS.forEach(k => { if (f[k] !== undefined) o[k] = f[k]; });
+          return o;
+        })
+      };
+    }
 
-    const validateForm = (f) => {
-      if (!f.broadcastDate || !f.startTime || !f.endTime || !f.content.trim() || !f.requester.trim()) return '필수 항목(*)을 모두 입력해주세요.';
-      if (toMin(f.endTime) <= toMin(f.startTime)) return '종료 시간은 시작 시간보다 늦어야 합니다.';
+    const CfgCtx = createContext(DEFAULT_CONFIG);
+    const useCfg = () => useContext(CfgCtx);
+
+    // ---------- 신청서 값 <-> 입력 상태 변환 ----------
+    function makeEmptyForm(cfg) {
+      const f = { newFiles: [] };
+      cfg.fields.forEach(fd => {
+        if (fd.type === 'multi') f[fd.key] = [];
+        else if (fd.type === 'script') { f.scriptType = '필요없음'; f.customScript = ''; }
+        else if (fd.type === 'file') f[fd.key] = [];
+        else if (fd.type === 'select' || fd.type === 'radio') f[fd.key] = fd.options.find(o => !(fd.allowOther && o === OTHER)) || '';
+        else f[fd.key] = '';
+      });
+      return f;
+    }
+    function toFormState(r, cfg) {
+      const f = makeEmptyForm(cfg);
+      cfg.fields.forEach(fd => {
+        const raw = r[fd.key];
+        if (fd.type === 'script') { f.scriptType = r.scriptType || '필요없음'; f.customScript = r.customScript || ''; return; }
+        if (fd.type === 'file') { f[fd.key] = Array.isArray(raw) ? raw : []; return; }
+        if (fd.type === 'multi') { f[fd.key] = Array.isArray(raw) ? raw : (raw ? [String(raw)] : []); return; }
+        if (raw === undefined || raw === null) return;
+        const s = Array.isArray(raw) ? raw.join(', ') : String(raw);
+        if (fd.type === 'select' || fd.type === 'radio') {
+          if (s === '') { f[fd.key] = ''; return; }
+          if (fd.options.includes(s) && !(fd.allowOther && s === OTHER)) { f[fd.key] = s; return; }
+          if (fd.allowOther) { f[fd.key] = OTHER; f[fd.key + '__other'] = s === OTHER ? '' : s; return; }
+          f[fd.key] = s;
+          return;
+        }
+        f[fd.key] = s;
+      });
+      return f;
+    }
+    function fromFormState(f, cfg) {
+      const out = {};
+      cfg.fields.forEach(fd => {
+        if (!fd.enabled) return;
+        if (fd.type === 'file') return;
+        if (fd.type === 'script') { out.scriptType = f.scriptType || '필요없음'; out.customScript = f.customScript || ''; return; }
+        if (fd.type === 'multi') { out[fd.key] = Array.isArray(f[fd.key]) ? f[fd.key] : []; return; }
+        const v = f[fd.key] ?? '';
+        if ((fd.type === 'select' || fd.type === 'radio') && fd.allowOther && v === OTHER) {
+          out[fd.key] = String(f[fd.key + '__other'] || '').trim() || OTHER;
+          return;
+        }
+        out[fd.key] = String(v);
+      });
+      return out;
+    }
+
+    // 수정 내역 비교 (어떤 항목이 바뀌었는지)
+    const normVal = v => Array.isArray(v) ? [...v].sort().join('|') : String(v ?? '').trim();
+    function prepareEdit(cur, form, cfg) {
+      const data = fromFormState(form, cfg);
+      const changed = [];
+      let fileField = null;
+      cfg.fields.forEach(fd => {
+        if (!fd.enabled) return;
+        if (fd.type === 'file') {
+          fileField = fd;
+          const keep = form[fd.key] || [];
+          const before = cur[fd.key] || [];
+          if ((form.newFiles || []).length > 0 || before.length !== keep.length || before.some(b => !keep.some(k => k.id === b.id))) changed.push(fd.label);
+          return;
+        }
+        const keys = fd.type === 'script' ? ['scriptType', 'customScript'] : [fd.key];
+        if (keys.some(k => normVal(cur[k]) !== normVal(data[k]))) changed.push(fd.label);
+      });
+      return { data, changed, fileField };
+    }
+
+    function validateForm(f, cfg) {
+      for (const fd of cfg.fields) {
+        if (!fd.enabled || !fd.required) continue;
+        let empty;
+        if (fd.type === 'file') empty = (f[fd.key] || []).length + (f.newFiles || []).length === 0;
+        else if (fd.type === 'script') empty = !f.scriptType;
+        else if (Array.isArray(f[fd.key])) empty = f[fd.key].length === 0;
+        else empty = !String(f[fd.key] ?? '').trim();
+        if (empty) return `필수 항목(*)을 모두 입력해주세요. (${fd.label})`;
+      }
+      if (f.broadcastDate && f.startTime && f.endTime && toMin(f.endTime) <= toMin(f.startTime)) return '종료 시간은 시작 시간보다 늦어야 합니다.';
       return null;
+    }
+
+    // 값이 있는지 / 엑셀 저장용 문자열
+    const hasVal = (r, fd) => {
+      if (fd.type === 'script') return !!r.scriptType;
+      const v = r[fd.key];
+      if (Array.isArray(v)) return v.length > 0;
+      return v !== undefined && v !== null && String(v).trim() !== '';
     };
+    const csvVal = (r, fd) => {
+      if (fd.type === 'script') return r.scriptType === '직접작성' ? r.customScript : r.scriptType;
+      const v = r[fd.key];
+      if (fd.type === 'file') return (v || []).map(m => m.name).join(' / ');
+      return Array.isArray(v) ? v.join('/') : v;
+    };
+
+    // ---------- 파일 첨부 (Firestore에 조각으로 저장 · 별도 결제 없이 사용) ----------
+    const chunkDoc = (id, i) => doc(db, 'artifacts', appId, 'public', 'data', 'filechunks', `${id}_${i}`);
+    const readAsBase64 = file => new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => { const s = String(r.result); resolve(s.slice(s.indexOf(',') + 1)); };
+      r.onerror = () => reject(r.error);
+      r.readAsDataURL(file);
+    });
+    async function uploadAttachment(file, uid) {
+      const id = ((typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2)).replace(/-/g, '');
+      const b64 = await readAsBase64(file);
+      const n = Math.max(1, Math.ceil(b64.length / MAX_CHUNK));
+      for (let i = 0; i < n; i += 4) {
+        await Promise.all(Array.from({ length: Math.min(4, n - i) }, (_, k) =>
+          setDoc(chunkDoc(id, i + k), { fileId: id, i: i + k, owner: uid, data: b64.slice((i + k) * MAX_CHUNK, (i + k + 1) * MAX_CHUNK) })));
+      }
+      return { id, name: file.name, size: file.size, type: file.type || 'application/octet-stream', chunks: n };
+    }
+    async function downloadAttachment(m) {
+      const parts = await Promise.all(Array.from({ length: m.chunks || 1 }, (_, i) => getDoc(chunkDoc(m.id, i))));
+      const b64 = parts.map(p => { if (!p.exists()) throw new Error('missing chunk'); return p.data().data; }).join('');
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([bytes], { type: m.type || 'application/octet-stream' }));
+      a.download = m.name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    }
+    const deleteAttachmentFiles = (m) => Promise.all(Array.from({ length: m.chunks || 1 }, (_, i) => deleteDoc(chunkDoc(m.id, i))));
+    const cleanupAttachments = (list) => (list || []).forEach(m => deleteAttachmentFiles(m).catch(() => {}));
+
+    // 요청 수정 저장 (새 파일 올리기 → 요청 갱신 → 지운 파일 정리)
+    async function commitEdit(ref, cur, form, uid, prep, extra) {
+      const payload = { ...prep.data, updatedAt: serverTimestamp(), ...extra };
+      let removed = [];
+      if (prep.fileField) {
+        const keep = form[prep.fileField.key] || [];
+        const added = [];
+        for (const f of (form.newFiles || [])) added.push(await uploadAttachment(f, uid));
+        payload[prep.fileField.key] = [...keep, ...added];
+        removed = (cur[prep.fileField.key] || []).filter(m => !keep.some(k => k.id === m.id));
+      }
+      await updateDoc(ref, payload);
+      cleanupAttachments(removed);
+    }
 
     // 상태별 색: 대기중=주황, 승인됨=초록, 완료=파랑, 반려=빨강
     const STATUS_STYLE = {
@@ -233,105 +445,7 @@
     }
 
     // ==========================================
-    // 요청서 입력 필드 (신청 / 관리자 수정 공용)
-    // ==========================================
-    function FormFields({ data, setData, requests = [], excludeId = null }) {
-      const set = (k, v) => setData(p => ({ ...p, [k]: v }));
-      const ch = e => set(e.target.name, e.target.value);
-      const toggleEq = eq => setData(p => ({
-        ...p, equipment: p.equipment.includes(eq) ? p.equipment.filter(i => i !== eq) : [...p.equipment, eq]
-      }));
-
-      const conflicts = useMemo(() => {
-        if (!data.broadcastDate || !data.startTime || !data.endTime || toMin(data.endTime) <= toMin(data.startTime)) return [];
-        return requests.filter(r => r.id !== excludeId && r.status !== '반려' && overlaps(r, data));
-      }, [requests, data.broadcastDate, data.startTime, data.endTime, excludeId]);
-
-      return (
-        <div className="space-y-5">
-          <Section icon={CalendarIcon} title="방송 일정">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <Field label="방송일" required><input type="date" name="broadcastDate" value={data.broadcastDate} onChange={ch} className={inputCls} /></Field>
-              <Field label="시작 시간" required><input type="time" name="startTime" value={data.startTime} onChange={ch} className={inputCls} /></Field>
-              <Field label="종료 예정 시간" required><input type="time" name="endTime" value={data.endTime} onChange={ch} className={inputCls} /></Field>
-            </div>
-            {conflicts.length > 0 && (
-              <div className="mt-4 flex gap-2.5 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-900">
-                <Info className="w-4 h-4 mt-0.5 shrink-0" />
-                <p>같은 시간대에 다른 방송 요청이 {conflicts.length}건 있습니다. 접수는 가능하며, 방송부에서 시간을 조율해 안내드립니다.</p>
-              </div>
-            )}
-            <div className="mt-4">
-              <Field label="방송 내용 (목적)" required>
-                <textarea name="content" value={data.content} onChange={ch} rows={2} placeholder="예: 학부모 총회 실시간 중계, 2학년 영어 듣기평가" className={inputCls} />
-              </Field>
-            </div>
-          </Section>
-
-          <Section icon={Users} title="요청자 정보">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <Field label="의뢰 부서">
-                <select name="department" value={data.department} onChange={ch} className={inputCls}>
-                  {departmentOptions.map(d => <option key={d} value={d}>{d}</option>)}
-                </select>
-                {data.department === '기타' && <input type="text" name="customDepartment" value={data.customDepartment} onChange={ch} placeholder="부서명을 직접 입력" className={`${inputCls} mt-2`} />}
-              </Field>
-              <Field label="담당자 (성함)" required><input type="text" name="requester" value={data.requester} onChange={ch} placeholder="홍길동 선생님" className={inputCls} /></Field>
-              <Field label="연락처 (내선/휴대폰)"><input type="text" name="contact" value={data.contact} onChange={ch} placeholder="내선 123" className={inputCls} /></Field>
-            </div>
-          </Section>
-
-          <Section icon={MapPin} title="방송 환경">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <Field label="방송 대상"><input type="text" name="audience" value={data.audience} onChange={ch} placeholder="예: 전교생, 1학년 3반~5반" className={inputCls} /></Field>
-              <Field label="장소"><input type="text" name="location" value={data.location} onChange={ch} placeholder="예: 시청각실, 체육관, 각 반 교실" className={inputCls} /></Field>
-              <Field label="방송 형태">
-                <select name="broadcastType" value={data.broadcastType} onChange={ch} className={inputCls}>
-                  {broadcastTypes.map(t => <option key={t} value={t}>{t}</option>)}
-                </select>
-                {data.broadcastType === '기타' && <input type="text" name="customBroadcastType" value={data.customBroadcastType} onChange={ch} placeholder="방송 형태를 직접 입력" className={`${inputCls} mt-2`} />}
-              </Field>
-              <Field label="필요 준비물">
-                <div className="flex flex-wrap gap-2">
-                  {equipmentOptions.map(eq => {
-                    const on = data.equipment.includes(eq);
-                    return <button type="button" key={eq} onClick={() => toggleEq(eq)}
-                      className={`px-3 py-1.5 rounded-full text-sm border transition ${on ? 'bg-sage-600 border-sage-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:border-sage-300'}`}>{eq}</button>;
-                  })}
-                </div>
-              </Field>
-            </div>
-          </Section>
-
-          <Section icon={FileText} title="세부 내용 및 자료">
-            <Field label="아나운서 멘트">
-              <div className="inline-flex p-1 bg-stone-100 rounded-xl">
-                {['필요없음', '기본양식', '직접작성'].map(t => (
-                  <button type="button" key={t} onClick={() => set('scriptType', t)}
-                    className={`px-4 py-1.5 rounded-lg text-sm font-medium transition ${data.scriptType === t ? 'bg-white text-sage-800 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`}>{t}</button>
-                ))}
-              </div>
-              {data.scriptType === '직접작성' && <textarea name="customScript" value={data.customScript} onChange={ch} rows={3} placeholder="아나운서가 읽을 멘트를 정확히 적어주세요." className={`${inputCls} mt-3`} />}
-              {data.scriptType === '기본양식' && (
-                <p className="mt-3 text-sm text-stone-500 bg-stone-50 p-3 rounded-xl border border-stone-100">
-                  안내방송 기본 양식이 적용됩니다. (예: "잠시 후 [내용] 관련 방송이 있을 예정입니다. 학생 여러분들은 자리에 착석해주시기 바랍니다.")
-                </p>
-              )}
-            </Field>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-5">
-              <Field label="방송 자료 링크 (여러 개는 한 줄에 하나씩)"><textarea name="materialLink" value={data.materialLink} onChange={ch} rows={4} placeholder={'https://...\nhttps://...'} className={`${inputCls} resize-y`} /></Field>
-              <Field label="기타 자료/파일 설명"><input type="text" name="fileDescription" value={data.fileDescription} onChange={ch} placeholder="예: USB로 PPT 파일 직접 전달 예정" className={inputCls} /></Field>
-            </div>
-            <div className="mt-5">
-              <Field label="비고 (기타 요청/참고사항)"><textarea name="remarks" value={data.remarks} onChange={ch} rows={2} placeholder="추가로 전달할 요청사항이 있다면 자유롭게 적어주세요." className={inputCls} /></Field>
-            </div>
-          </Section>
-        </div>
-      );
-    }
-
-    // ==========================================
-    // 한 화면 신청서 (신청 화면 전용 · 스크롤 없이 한눈에)
+    // 신청서 입력 칸 (항목 설정에 따라 자동으로 그려짐)
     // ==========================================
     const cInput = "w-full rounded-lg border border-stone-200 bg-white px-3 py-2 text-sm text-stone-800 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-sage-300 focus:border-sage-400 transition";
 
@@ -344,104 +458,270 @@
       );
     }
 
-    function CompactForm({ data, setData, requests, isSubmitting }) {
+    const SPAN_WIDE = { 1: '', 2: 'sm:col-span-2', 3: 'sm:col-span-2 lg:col-span-3', 4: 'sm:col-span-2 lg:col-span-4' };
+    const SPAN_NARROW = { 1: '', 2: 'sm:col-span-2', 3: 'sm:col-span-2', 4: 'sm:col-span-2' };
+    const segCls = (on) => `flex-1 whitespace-nowrap px-2 py-1.5 rounded-md text-sm font-medium transition ${on ? 'bg-white text-sage-800 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`;
+
+    function FilePicker({ fd, data, setData, onWarn }) {
+      const inputRef = useRef(null);
+      const metas = data[fd.key] || [];
+      const news = data.newFiles || [];
+      const maxMB = fd.maxMB || 5;
+      const maxCount = fd.maxCount || 3;
+
+      const pick = (e) => {
+        const picked = Array.from(e.target.files || []);
+        e.target.value = '';
+        const ok = [];
+        for (const f of picked) {
+          if (f.size > maxMB * 1024 * 1024) { onWarn?.(`'${f.name}' 파일이 ${maxMB}MB를 넘어 첨부할 수 없습니다. 큰 파일은 자료 링크로 올려주세요.`); continue; }
+          if (metas.length + news.length + ok.length >= maxCount) { onWarn?.(`파일은 최대 ${maxCount}개까지 첨부할 수 있습니다.`); break; }
+          ok.push(f);
+        }
+        if (ok.length) setData(p => ({ ...p, newFiles: [...(p.newFiles || []), ...ok] }));
+      };
+      const removeMeta = id => setData(p => ({ ...p, [fd.key]: (p[fd.key] || []).filter(m => m.id !== id) }));
+      const removeNew = idx => setData(p => ({ ...p, newFiles: (p.newFiles || []).filter((_, i) => i !== idx) }));
+
+      return (
+        <div>
+          <input ref={inputRef} type="file" multiple onChange={pick} className="hidden" />
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={() => inputRef.current && inputRef.current.click()} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-medium text-stone-600 bg-white border border-stone-200 hover:bg-stone-50 transition">
+              <Paperclip className="w-4 h-4" />파일 선택
+            </button>
+            <span className="text-[11px] text-stone-400">최대 {maxCount}개 · 파일당 {maxMB}MB 이하</span>
+          </div>
+          {(metas.length > 0 || news.length > 0) && (
+            <ul className="mt-2 space-y-1">
+              {metas.map(m => (
+                <li key={m.id} className="flex items-center gap-2 text-sm text-stone-700 bg-stone-50 border border-stone-100 rounded-lg px-2.5 py-1.5">
+                  <Paperclip className="w-3.5 h-3.5 text-stone-400 shrink-0" /><span className="truncate flex-1">{m.name}</span><span className="text-xs text-stone-400 shrink-0">{fmtSize(m.size)}</span>
+                  <button type="button" onClick={() => removeMeta(m.id)} title="첨부 삭제" className="p-0.5 rounded text-stone-400 hover:text-rose-500"><X className="w-4 h-4" /></button>
+                </li>
+              ))}
+              {news.map((f, i) => (
+                <li key={i} className="flex items-center gap-2 text-sm text-stone-700 bg-sage-50 border border-sage-100 rounded-lg px-2.5 py-1.5">
+                  <Upload className="w-3.5 h-3.5 text-sage-600 shrink-0" /><span className="truncate flex-1">{f.name}</span><span className="text-xs text-stone-400 shrink-0">{fmtSize(f.size)} · 제출 시 업로드</span>
+                  <button type="button" onClick={() => removeNew(i)} title="선택 취소" className="p-0.5 rounded text-stone-400 hover:text-rose-500"><X className="w-4 h-4" /></button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      );
+    }
+
+    function FieldInput({ fd, data, setData, onWarn }) {
       const set = (k, v) => setData(p => ({ ...p, [k]: v }));
-      const ch = e => set(e.target.name, e.target.value);
-      const toggleEq = eq => setData(p => ({
-        ...p, equipment: p.equipment.includes(eq) ? p.equipment.filter(i => i !== eq) : [...p.equipment, eq]
-      }));
+      const v = data[fd.key];
+      const sv = v ?? '';
+
+      if (fd.type === 'date' || fd.type === 'time')
+        return <input type={fd.type} value={sv} onChange={e => set(fd.key, e.target.value)} className={cInput} />;
+      if (fd.type === 'text')
+        return <input type="text" value={Array.isArray(sv) ? sv.join(', ') : sv} onChange={e => set(fd.key, e.target.value)} placeholder={fd.placeholder || undefined} className={cInput} />;
+      if (fd.type === 'textarea')
+        return <textarea rows={2} value={Array.isArray(sv) ? sv.join(', ') : sv} onChange={e => set(fd.key, e.target.value)} placeholder={fd.placeholder || undefined} className={`${cInput} resize-y`} />;
+      if (fd.type === 'links')
+        return <textarea rows={3} value={sv} onChange={e => set(fd.key, e.target.value)} placeholder={fd.placeholder || 'https://...\nhttps://...\n(링크가 많으면 줄을 계속 추가하세요. 칸 오른쪽 아래를 끌면 더 커집니다)'} className={`${cInput} resize-y min-h-[76px]`} />;
+
+      if (fd.type === 'multi') {
+        const arr = Array.isArray(v) ? v : [];
+        const toggle = o => set(fd.key, arr.includes(o) ? arr.filter(x => x !== o) : [...arr, o]);
+        const opts = [...fd.options, ...arr.filter(x => !fd.options.includes(x))];
+        return (
+          <div className="flex flex-wrap gap-1.5">
+            {opts.map(o => {
+              const on = arr.includes(o);
+              return <button type="button" key={o} onClick={() => toggle(o)}
+                className={`px-2.5 py-1.5 rounded-full text-xs border transition ${on ? 'bg-sage-600 border-sage-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:border-sage-300'}`}>{o}</button>;
+            })}
+          </div>
+        );
+      }
+
+      if (fd.type === 'select' || fd.type === 'radio') {
+        const opts = fd.options.filter(o => !(fd.allowOther && o === OTHER));
+        const extra = sv && sv !== OTHER && !opts.includes(sv) ? [sv] : [];
+        const otherInput = fd.allowOther && sv === OTHER && (
+          <input type="text" value={data[fd.key + '__other'] || ''} onChange={e => set(fd.key + '__other', e.target.value)} placeholder={fd.otherPlaceholder || '직접 입력'} className={`${cInput} mt-1.5`} />
+        );
+        if (fd.type === 'select') {
+          return (
+            <>
+              <select value={sv} onChange={e => set(fd.key, e.target.value)} className={cInput}>
+                {!fd.required && <option value="">선택 안 함</option>}
+                {[...opts, ...extra].map(o => <option key={o} value={o}>{o}</option>)}
+                {fd.allowOther && <option value={OTHER}>기타 (직접 입력)</option>}
+              </select>
+              {otherInput}
+            </>
+          );
+        }
+        const all = [...opts, ...extra, ...(fd.allowOther ? [OTHER] : [])];
+        return (
+          <>
+            <div className="flex flex-wrap p-0.5 bg-stone-100 rounded-lg gap-0.5">
+              {all.map(o => (
+                <button type="button" key={o} onClick={() => set(fd.key, (!fd.required && sv === o) ? '' : o)} className={segCls(sv === o)}>{o}</button>
+              ))}
+            </div>
+            {otherInput}
+          </>
+        );
+      }
+
+      if (fd.type === 'script') {
+        const st = data.scriptType || '필요없음';
+        return (
+          <>
+            <div className="flex p-0.5 bg-stone-100 rounded-lg">
+              {['필요없음', '기본양식', '직접작성'].map(t => (
+                <button type="button" key={t} onClick={() => set('scriptType', t)} className={segCls(st === t)}>{t}</button>
+              ))}
+            </div>
+            {st === '기본양식' && <p className="text-[11px] text-stone-400 mt-1">안내방송 기본 양식이 적용됩니다.</p>}
+          </>
+        );
+      }
+
+      if (fd.type === 'file') return <FilePicker fd={fd} data={data} setData={setData} onWarn={onWarn} />;
+      return null;
+    }
+
+    function FieldGrid({ data, setData, requests = [], excludeId = null, cols = 'wide', onWarn }) {
+      const cfg = useCfg();
+      const fields = cfg.fields.filter(f => f.enabled);
+      const wide = cols === 'wide';
+      const spanMap = wide ? SPAN_WIDE : SPAN_NARROW;
+      const gridCls = wide ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4' : 'grid-cols-1 sm:grid-cols-2';
+      const fullCls = wide ? 'sm:col-span-2 lg:col-span-4' : 'sm:col-span-2';
 
       const conflicts = useMemo(() => {
         if (!data.broadcastDate || !data.startTime || !data.endTime || toMin(data.endTime) <= toMin(data.startTime)) return [];
-        return requests.filter(r => r.status !== '반려' && overlaps(r, data));
-      }, [requests, data.broadcastDate, data.startTime, data.endTime]);
+        return requests.filter(r => r.id !== excludeId && r.status !== '반려' && overlaps(r, data));
+      }, [requests, data.broadcastDate, data.startTime, data.endTime, excludeId]);
 
+      // 겹침 안내는 '종료 시간'이 있는 줄 바로 아래에 보여줌
+      const rows = []; let cur = [], sum = 0;
+      fields.forEach(f => { if (sum + f.span > 4) { rows.push(cur); cur = []; sum = 0; } cur.push(f); sum += f.span; });
+      if (cur.length) rows.push(cur);
+      const tRow = rows.find(r => r.some(f => f.key === 'endTime'));
+      const bannerAfter = tRow ? tRow[tRow.length - 1].key : null;
+
+      return (
+        <div className={`grid ${gridCls} gap-x-4 gap-y-3.5`}>
+          {fields.map(fd => (
+            <React.Fragment key={fd.key}>
+              <CField label={fd.label} required={fd.required} className={spanMap[fd.span] || ''}>
+                <FieldInput fd={fd} data={data} setData={setData} onWarn={onWarn} />
+              </CField>
+              {fd.type === 'script' && data.scriptType === '직접작성' && (
+                <CField label={`${fd.label} 내용`} className={fullCls}>
+                  <textarea value={data.customScript || ''} onChange={e => setData(p => ({ ...p, customScript: e.target.value }))} rows={2} placeholder="아나운서가 읽을 멘트를 정확히 적어주세요." className={`${cInput} resize-none`} />
+                </CField>
+              )}
+              {bannerAfter === fd.key && conflicts.length > 0 && (
+                <div className={`${fullCls} flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900`}>
+                  <Info className="w-4 h-4 shrink-0" />
+                  <p>같은 시간대에 다른 방송 요청이 {conflicts.length}건 있습니다. 접수는 가능하며, 방송부에서 시간을 조율해 안내드립니다.</p>
+                </div>
+              )}
+            </React.Fragment>
+          ))}
+        </div>
+      );
+    }
+
+    // ==========================================
+    // 요청 내용 보기 (관리자 · 신청자 공용)
+    // ==========================================
+    function AttachmentList({ items = [], addToast }) {
+      const [busy, setBusy] = useState(null);
+      const get = async (m) => {
+        setBusy(m.id);
+        try { await downloadAttachment(m); }
+        catch (e) { console.error(e); addToast && addToast("파일을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.", "error"); }
+        finally { setBusy(null); }
+      };
+      return (
+        <ul className="space-y-1.5">
+          {items.map(m => (
+            <li key={m.id}>
+              <button type="button" onClick={() => get(m)} className="inline-flex items-center gap-1.5 text-sage-700 hover:underline text-left break-all">
+                <Paperclip className="w-3.5 h-3.5 shrink-0" />{m.name}
+                <span className="text-stone-400 text-xs no-underline">({fmtSize(m.size)})</span>
+                {busy === m.id && <span className="text-xs text-stone-400">내려받는 중...</span>}
+              </button>
+            </li>
+          ))}
+        </ul>
+      );
+    }
+
+    function FieldValue({ req, fd, addToast }) {
+      const v = req[fd.key];
+      if (fd.type === 'script') return (
+        <>
+          <span className="text-stone-700">{req.scriptType}</span>
+          {req.scriptType === '직접작성' && <p className="mt-1 text-stone-700 bg-white p-2.5 rounded-lg whitespace-pre-wrap">{req.customScript}</p>}
+        </>
+      );
+      if (fd.type === 'links') return <LinkList text={v} />;
+      if (fd.type === 'file') return <AttachmentList items={v || []} addToast={addToast} />;
+      if (Array.isArray(v)) return (
+        <div className="flex flex-wrap gap-1.5 mt-0.5">{v.map(x => <span key={x} className="bg-white border border-stone-200 text-stone-600 px-2.5 py-1 rounded-full text-xs">{x}</span>)}</div>
+      );
+      return <span className="text-stone-700 whitespace-pre-wrap">{String(v)}</span>;
+    }
+
+    function DetailFields({ req, showCreated, addToast }) {
+      const cfg = useCfg();
+      const items = cfg.fields.filter(fd => fd.type !== 'date' && fd.type !== 'time' && hasVal(req, fd));
+      const wideType = fd => ['textarea', 'links', 'file', 'script', 'multi'].includes(fd.type);
+      return (
+        <div className="grid grid-cols-2 gap-3 text-sm">
+          {items.map(fd => (
+            <div key={fd.key} className={`bg-stone-50 p-3 rounded-xl ${wideType(fd) ? 'col-span-2' : ''}`}>
+              <span className="block text-xs text-stone-400 mb-0.5">{fd.label}</span>
+              <FieldValue req={req} fd={fd} addToast={addToast} />
+            </div>
+          ))}
+          {showCreated && (
+            <div className="bg-stone-50 p-3 rounded-xl">
+              <span className="block text-xs text-stone-400 mb-0.5">접수</span>
+              <span className="text-stone-700">{fmtCreated(req.createdAt) || '-'}</span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ==========================================
+    // 한 화면 신청서 (신청 화면 전용 · 스크롤 없이 한눈에)
+    // ==========================================
+    function CompactForm({ data, setData, requests, isSubmitting, progress, onWarn }) {
+      const cfg = useCfg();
       return (
         <div className="bg-white rounded-2xl border border-stone-200/70 shadow-sm">
           <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-3.5 border-b border-stone-100 bg-gradient-to-r from-sage-50 to-white rounded-t-2xl">
             <div className="flex items-center gap-2.5">
               <span className="w-8 h-8 rounded-lg bg-sage-600 text-white flex items-center justify-center"><Megaphone className="w-4 h-4" /></span>
               <div>
-                <h1 className="text-lg font-bold text-stone-800 leading-tight">방송 협조 요청서</h1>
-                <p className="text-xs text-stone-500">필요한 내용을 입력하고 바로 제출해 주세요.</p>
+                <h1 className="text-lg font-bold text-stone-800 leading-tight">{cfg.formTitle}</h1>
+                {cfg.formSubtitle && <p className="text-xs text-stone-500">{cfg.formSubtitle}</p>}
               </div>
             </div>
             <span className="text-xs text-stone-400 shrink-0"><span className="text-rose-400">*</span> 필수 항목</span>
           </div>
 
-          <div className="p-5 sm:p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-4 gap-y-3.5">
-            {/* 1행: 일정 + 부서 */}
-            <CField label="방송일" required><input type="date" name="broadcastDate" value={data.broadcastDate} onChange={ch} className={cInput} /></CField>
-            <CField label="시작 시간" required><input type="time" name="startTime" value={data.startTime} onChange={ch} className={cInput} /></CField>
-            <CField label="종료 예정 시간" required><input type="time" name="endTime" value={data.endTime} onChange={ch} className={cInput} /></CField>
-            <CField label="의뢰 부서">
-              <select name="department" value={data.department} onChange={ch} className={cInput}>
-                {departmentOptions.map(d => <option key={d} value={d}>{d}</option>)}
-              </select>
-              {data.department === '기타' && <input type="text" name="customDepartment" value={data.customDepartment} onChange={ch} placeholder="부서명 직접 입력" className={`${cInput} mt-1.5`} />}
-            </CField>
-
-            {conflicts.length > 0 && (
-              <div className="sm:col-span-2 lg:col-span-4 flex items-center gap-2 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                <Info className="w-4 h-4 shrink-0" />
-                <p>같은 시간대에 다른 방송 요청이 {conflicts.length}건 있습니다. 접수는 가능하며, 방송부에서 시간을 조율해 안내드립니다.</p>
-              </div>
-            )}
-
-            {/* 2행: 요청자 + 대상/장소 */}
-            <CField label="담당자 (성함)" required><input type="text" name="requester" value={data.requester} onChange={ch} placeholder="홍길동 선생님" className={cInput} /></CField>
-            <CField label="연락처 (내선/휴대폰)"><input type="text" name="contact" value={data.contact} onChange={ch} placeholder="내선 123" className={cInput} /></CField>
-            <CField label="방송 대상"><input type="text" name="audience" value={data.audience} onChange={ch} placeholder="예: 전교생, 1학년 3~5반" className={cInput} /></CField>
-            <CField label="장소"><input type="text" name="location" value={data.location} onChange={ch} placeholder="예: 시청각실, 각 반 교실" className={cInput} /></CField>
-
-            {/* 3행: 내용 + 형태 + 멘트 */}
-            <CField label="방송 내용 (목적)" required className="sm:col-span-2">
-              <textarea name="content" value={data.content} onChange={ch} rows={2} placeholder="예: 학부모 총회 실시간 중계, 2학년 영어 듣기평가" className={`${cInput} resize-none`} />
-            </CField>
-            <CField label="방송 형태">
-              <select name="broadcastType" value={data.broadcastType} onChange={ch} className={cInput}>
-                {broadcastTypes.map(t => <option key={t} value={t}>{t}</option>)}
-              </select>
-              {data.broadcastType === '기타' && <input type="text" name="customBroadcastType" value={data.customBroadcastType} onChange={ch} placeholder="방송 형태 직접 입력" className={`${cInput} mt-1.5`} />}
-            </CField>
-            <CField label="아나운서 멘트">
-              <div className="flex p-0.5 bg-stone-100 rounded-lg">
-                {['필요없음', '기본양식', '직접작성'].map(t => (
-                  <button type="button" key={t} onClick={() => set('scriptType', t)}
-                    className={`flex-1 px-2 py-1.5 rounded-md text-sm font-medium transition ${data.scriptType === t ? 'bg-white text-sage-800 shadow-sm' : 'text-stone-500 hover:text-stone-700'}`}>{t}</button>
-                ))}
-              </div>
-              {data.scriptType === '기본양식' && <p className="text-[11px] text-stone-400 mt-1">안내방송 기본 양식이 적용됩니다.</p>}
-            </CField>
-            {data.scriptType === '직접작성' && (
-              <CField label="아나운서 멘트 내용" className="sm:col-span-2 lg:col-span-4">
-                <textarea name="customScript" value={data.customScript} onChange={ch} rows={2} placeholder="아나운서가 읽을 멘트를 정확히 적어주세요." className={`${cInput} resize-none`} />
-              </CField>
-            )}
-
-            {/* 4행: 준비물 + 자료 */}
-            <CField label="필요 준비물" className="sm:col-span-2">
-              <div className="flex flex-wrap gap-1.5">
-                {equipmentOptions.map(eq => {
-                  const on = data.equipment.includes(eq);
-                  return <button type="button" key={eq} onClick={() => toggleEq(eq)}
-                    className={`px-2.5 py-1.5 rounded-full text-xs border transition ${on ? 'bg-sage-600 border-sage-600 text-white' : 'bg-white border-stone-200 text-stone-600 hover:border-sage-300'}`}>{eq}</button>;
-                })}
-              </div>
-            </CField>
-            <CField label="자료 링크 (유튜브, 드라이브 등 · 여러 개는 한 줄에 하나씩)" className="sm:col-span-2">
-              <textarea name="materialLink" value={data.materialLink} onChange={ch} rows={3} placeholder={'https://...\nhttps://...\n(링크가 많으면 줄을 계속 추가하세요. 칸 오른쪽 아래를 끌면 더 커집니다)'} className={`${cInput} resize-y min-h-[76px]`} />
-            </CField>
-
-            {/* 5행: 파일 설명 + 비고 + 제출 */}
-            <CField label="기타 자료/파일 설명"><input type="text" name="fileDescription" value={data.fileDescription} onChange={ch} placeholder="예: USB로 PPT 전달 예정" className={cInput} /></CField>
-            <CField label="비고 (기타 요청/참고사항)" className="sm:col-span-2">
-              <input type="text" name="remarks" value={data.remarks} onChange={ch} placeholder="추가로 전달할 요청사항이 있다면 적어주세요." className={cInput} />
-            </CField>
-            <div className="flex items-end">
-              <button type="submit" disabled={isSubmitting} className={`${btnPrimary} w-full py-2.5`}>
+          <div className="p-5 sm:p-6">
+            <FieldGrid data={data} setData={setData} requests={requests} cols="wide" onWarn={onWarn} />
+            <div className="flex justify-end mt-4">
+              <button type="submit" disabled={isSubmitting} className={`${btnPrimary} w-full sm:w-56 py-2.5`}>
                 {isSubmitting
-                  ? <><span className="animate-spin h-4 w-4 border-2 border-white border-t-transparent rounded-full"></span> 전송 중...</>
+                  ? <><span className="animate-spin h-4 w-4 border-2 border-white border-t-transparent rounded-full"></span> {progress || '전송 중...'}</>
                   : <><Send className="h-4 w-4" /> 요청서 제출</>}
               </button>
             </div>
@@ -461,9 +741,10 @@
     };
 
     function MyRequests({ requests, user, addToast }) {
+      const cfg = useCfg();
       const [openId, setOpenId] = useState(null);
       const [editing, setEditing] = useState(null);
-      const [editForm, setEditForm] = useState(emptyForm);
+      const [editForm, setEditForm] = useState({});
       const [saving, setSaving] = useState(false);
       const [delTarget, setDelTarget] = useState(null);
 
@@ -476,22 +757,19 @@
       const canEdit = r => r.status === '대기중' || r.status === '승인됨';
       const canDelete = r => r.status !== '완료';
 
-      const openEdit = (r) => { setEditing(r); setEditForm(toFormState(r)); };
+      const openEdit = (r) => { setEditing(r); setEditForm(toFormState(r, cfg)); };
       const saveEdit = async () => {
-        const err = validateForm(editForm);
+        const err = validateForm(editForm, cfg);
         if (err) { addToast(err, "error"); return; }
         const cur = requests.find(r => r.id === editing.id) || editing;
         if (!canEdit(cur)) { addToast("이미 처리된 요청이라 수정할 수 없습니다. 방송부에 문의해 주세요.", "error"); setEditing(null); return; }
-        const data = fromFormState(editForm);
-        const changed = diffFields(cur, data);
-        if (changed.length === 0) { setEditing(null); addToast("변경된 내용이 없습니다.", "info"); return; }
+        const prep = prepareEdit(cur, editForm, cfg);
+        if (prep.changed.length === 0) { setEditing(null); addToast("변경된 내용이 없습니다.", "info"); return; }
         setSaving(true);
         try {
-          await updateDoc(reqDoc(editing.id), {
-            ...data,
-            updatedAt: serverTimestamp(),
+          await commitEdit(reqDoc(editing.id), cur, editForm, user.uid, prep, {
             requesterEditedAt: serverTimestamp(),
-            requesterEditedFields: changed,
+            requesterEditedFields: prep.changed,
             needsReview: true
           });
           addToast("수정 내용이 방송부에 전달되었습니다.", "success");
@@ -500,7 +778,7 @@
         finally { setSaving(false); }
       };
       const confirmDelete = async () => {
-        try { await deleteDoc(reqDoc(delTarget.id)); addToast("신청이 삭제되었습니다.", "success"); }
+        try { await deleteDoc(reqDoc(delTarget.id)); cleanupAttachments(delTarget.attachments); addToast("신청이 삭제되었습니다.", "success"); }
         catch (e) { console.error(e); addToast("삭제 중 오류가 발생했습니다.", "error"); }
         setDelTarget(null);
       };
@@ -551,35 +829,8 @@
                     </div>
 
                     {open && (
-                      <div className="px-5 pb-5 pt-4 border-t border-stone-100 grid grid-cols-1 md:grid-cols-2 gap-4 text-sm fade-in">
-                        <div className="space-y-3">
-                          <div><span className="block text-xs font-semibold text-stone-400 mb-1">방송 내용</span><p className="bg-stone-50 p-3 rounded-xl text-stone-700 whitespace-pre-wrap">{r.content}</p></div>
-                          <div className="grid grid-cols-2 gap-3 bg-stone-50 p-3 rounded-xl">
-                            <div><span className="block text-xs text-stone-400">의뢰 부서</span><span className="font-medium text-stone-700">{r.department}</span></div>
-                            <div><span className="block text-xs text-stone-400">담당자</span><span className="font-medium text-stone-700">{r.requester}</span></div>
-                            <div><span className="block text-xs text-stone-400">연락처</span><span className="font-medium text-stone-700">{r.contact || '-'}</span></div>
-                            <div><span className="block text-xs text-stone-400">방송 대상</span><span className="font-medium text-stone-700">{r.audience || '-'}</span></div>
-                            <div><span className="block text-xs text-stone-400">장소</span><span className="font-medium text-stone-700">{r.location || '-'}</span></div>
-                            <div><span className="block text-xs text-stone-400">방송 형태</span><span className="font-medium text-stone-700">{r.broadcastType}</span></div>
-                          </div>
-                        </div>
-                        <div className="space-y-3">
-                          <div className="bg-stone-50 p-3 rounded-xl">
-                            <span className="block text-xs text-stone-400 mb-2">필요 준비물</span>
-                            <div className="flex flex-wrap gap-1.5">
-                              {r.equipment?.length > 0 ? r.equipment.map(eq => <span key={eq} className="bg-white border border-stone-200 text-stone-600 px-2.5 py-1 rounded-full text-xs">{eq}</span>) : <span className="text-stone-400">없음</span>}
-                            </div>
-                          </div>
-                          <div className="bg-stone-50 p-3 rounded-xl space-y-2.5">
-                            <div>
-                              <span className="block text-xs text-stone-400">아나운서 멘트 ({r.scriptType})</span>
-                              {r.scriptType === '직접작성' && <p className="mt-1 text-stone-700 bg-white p-2.5 rounded-lg whitespace-pre-wrap">{r.customScript}</p>}
-                            </div>
-                            <div><span className="block text-xs text-stone-400">자료 링크</span><LinkList text={r.materialLink} /></div>
-                            <div><span className="block text-xs text-stone-400">기타 자료/파일 설명</span><span className="text-stone-700">{r.fileDescription || '-'}</span></div>
-                            {r.remarks && <div><span className="block text-xs text-stone-400">비고</span><span className="text-stone-700 whitespace-pre-wrap">{r.remarks}</span></div>}
-                          </div>
-                        </div>
+                      <div className="px-5 pb-5 pt-4 border-t border-stone-100 fade-in">
+                        <DetailFields req={r} addToast={addToast} />
                       </div>
                     )}
                   </li>
@@ -591,7 +842,7 @@
           {editing && (
             <Modal title="내 신청 수정" onClose={() => setEditing(null)} wide>
               <div className="p-5 sm:p-6 bg-stone-50/60 max-h-[70vh] overflow-y-auto">
-                <FormFields data={editForm} setData={setEditForm} requests={requests} excludeId={editing.id} />
+                <FieldGrid data={editForm} setData={setEditForm} requests={requests} excludeId={editing.id} cols="narrow" onWarn={m => addToast(m, "error")} />
               </div>
               <div className="flex items-center justify-between gap-2 px-6 py-4 border-t border-stone-100">
                 <p className="text-xs text-stone-400">저장하면 방송부 관리자 화면에 수정 표시와 함께 바로 반영됩니다.</p>
@@ -624,20 +875,40 @@
     // 신청 화면
     // ==========================================
     function RequestForm({ addToast, user, requests, notifyEmail }) {
+      const cfg = useCfg();
       const [isSubmitting, setIsSubmitting] = useState(false);
-      const [formData, setFormData] = useState(emptyForm);
+      const [progress, setProgress] = useState('');
+      const [formData, setFormData] = useState(() => makeEmptyForm(cfg));
       const [submitted, setSubmitted] = useState(null);
+      const dirtyRef = useRef(false);
+
+      // 항목 설정이 바뀌면(아직 입력 전이라면) 새 설정으로 빈 신청서를 다시 준비
+      const cfgSig = JSON.stringify(cfg.fields);
+      useEffect(() => { if (!dirtyRef.current) setFormData(makeEmptyForm(cfg)); }, [cfgSig]);
+      const changeForm = (fn) => { dirtyRef.current = true; setFormData(fn); };
 
       const handleSubmit = async (e) => {
         e.preventDefault();
         if (!user) { addToast("데이터베이스 연결을 확인해주세요.", "error"); return; }
-        const err = validateForm(formData);
+        const err = validateForm(formData, cfg);
         if (err) { addToast(err, "error"); return; }
 
         setIsSubmitting(true);
+        let uploaded = [];
         try {
+          const base = fromFormState(formData, cfg);
+          const fileField = cfg.fields.find(f => f.type === 'file' && f.enabled);
+          if (fileField) {
+            const files = formData.newFiles || [];
+            for (let i = 0; i < files.length; i++) {
+              setProgress(`파일 올리는 중 (${i + 1}/${files.length})`);
+              uploaded.push(await uploadAttachment(files[i], user.uid));
+            }
+            base[fileField.key] = uploaded;
+          }
+          setProgress('');
           const submitData = {
-            ...fromFormState(formData),
+            ...base,
             status: '대기중',
             createdAt: serverTimestamp(),
             submitterId: user.uid
@@ -667,11 +938,17 @@
           } catch (mailErr) { console.error("이메일 발송 실패", mailErr); }
 
           setSubmitted(submitData);
-          setFormData(emptyForm);
+          dirtyRef.current = false;
+          setFormData(makeEmptyForm(cfg));
           window.scrollTo({ top: 0, behavior: 'smooth' });
         } catch (error) {
           console.error(error);
-          addToast("제출 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.", "error");
+          cleanupAttachments(uploaded);
+          setProgress('');
+          const denied = String(error && (error.code || error.message)).includes('permission');
+          addToast(denied && uploaded.length > 0
+            ? "파일을 저장할 권한이 없습니다. Firebase 보안 규칙에서 'filechunks' 저장을 허용해 주세요."
+            : "제출 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.", "error");
         } finally {
           setIsSubmitting(false);
         }
@@ -700,7 +977,7 @@
         <div>
           <div className="max-w-5xl mx-auto fade-in">
             <form onSubmit={handleSubmit}>
-              <CompactForm data={formData} setData={setFormData} requests={requests} isSubmitting={isSubmitting} />
+              <CompactForm data={formData} setData={changeForm} requests={requests} isSubmitting={isSubmitting} progress={progress} onWarn={m => addToast(m, "error")} />
             </form>
           </div>
           <MyRequests requests={requests} user={user} addToast={addToast} />
@@ -786,7 +1063,7 @@
       );
     }
 
-    function RequestRow({ req, expanded, onToggle, hasConflict, onStatus, onEdit, onDelete, onMemo, onAck, onAckAdmin }) {
+    function RequestRow({ req, expanded, onToggle, hasConflict, onStatus, onEdit, onDelete, onMemo, onAck, onAckAdmin, addToast }) {
       const isToday = req.broadcastDate === todayStr();
       const flagRing = req.needsReview ? 'ring-2 ring-fuchsia-400' : req.adminEditedAt ? 'ring-2 ring-violet-300' : '';
       return (
@@ -827,43 +1104,10 @@
 
           {expanded && (
             <div className="px-5 pb-5 pt-1 grid grid-cols-1 md:grid-cols-2 gap-5 border-t border-stone-100 mt-1 fade-in">
-              <div className="space-y-4 pt-4">
-                <div>
-                  <span className="block text-xs font-semibold text-stone-400 mb-1.5">방송 내용</span>
-                  <p className="text-sm text-stone-700 bg-stone-50 p-3 rounded-xl whitespace-pre-wrap">{req.content}</p>
-                </div>
-                {req.remarks && <div>
-                  <span className="block text-xs font-semibold text-stone-400 mb-1.5">비고</span>
-                  <p className="text-sm text-stone-700 bg-stone-50 p-3 rounded-xl whitespace-pre-wrap">{req.remarks}</p>
-                </div>}
-                <div className="grid grid-cols-2 gap-3 bg-stone-50 p-3 rounded-xl text-sm">
-                  <div><span className="block text-xs text-stone-400">방송 형태</span><span className="font-medium text-stone-700">{req.broadcastType}</span></div>
-                  <div><span className="block text-xs text-stone-400">방송 대상</span><span className="font-medium text-stone-700">{req.audience || '-'}</span></div>
-                  <div><span className="block text-xs text-stone-400">연락처</span><span className="font-medium text-stone-700">{req.contact || '-'}</span></div>
-                  <div><span className="block text-xs text-stone-400">접수</span><span className="font-medium text-stone-700">{fmtCreated(req.createdAt) || '-'}</span></div>
-                </div>
+              <div className="pt-4">
+                <DetailFields req={req} showCreated addToast={addToast} />
               </div>
               <div className="space-y-4 pt-4">
-                <div className="bg-stone-50 p-3 rounded-xl">
-                  <span className="block text-xs text-stone-400 mb-2">필요 준비물</span>
-                  <div className="flex flex-wrap gap-1.5">
-                    {req.equipment?.length > 0 ? req.equipment.map(eq => <span key={eq} className="bg-white border border-stone-200 text-stone-600 px-2.5 py-1 rounded-full text-xs">{eq}</span>) : <span className="text-sm text-stone-400">없음</span>}
-                  </div>
-                </div>
-                <div className="bg-stone-50 p-3 rounded-xl space-y-3 text-sm">
-                  <div>
-                    <span className="block text-xs text-stone-400">아나운서 멘트 ({req.scriptType})</span>
-                    {req.scriptType === '직접작성' && <p className="mt-1 text-stone-700 bg-white p-2.5 rounded-lg whitespace-pre-wrap">{req.customScript}</p>}
-                  </div>
-                  <div>
-                    <span className="block text-xs text-stone-400">자료 링크</span>
-                    <LinkList text={req.materialLink} />
-                  </div>
-                  <div>
-                    <span className="block text-xs text-stone-400">파일 전달 방식</span>
-                    <span className="text-stone-700">{req.fileDescription || '-'}</span>
-                  </div>
-                </div>
                 {(req.adminEditedAt || req.requesterEditedAt) && (
                   <div className="rounded-xl border border-violet-200 bg-violet-50 p-3 text-sm space-y-2">
                     <span className="block text-xs font-semibold text-violet-700">수정 내역</span>
@@ -890,7 +1134,8 @@
     // ==========================================
     // 관리자 대시보드
     // ==========================================
-    function AdminDashboard({ requests, addToast }) {
+    function AdminDashboard({ requests, addToast, user }) {
+      const cfg = useCfg();
       const [filter, setFilter] = useState('all');
       const [scope, setScope] = useState('upcoming');
       const [sortBy, setSortBy] = useState('date');
@@ -898,7 +1143,7 @@
       const [selectedDate, setSelectedDate] = useState(null);
       const [expandedId, setExpandedId] = useState(null);
       const [editing, setEditing] = useState(null);
-      const [editForm, setEditForm] = useState(emptyForm);
+      const [editForm, setEditForm] = useState({});
       const [saving, setSaving] = useState(false);
       const [deleteTarget, setDeleteTarget] = useState(null);
       const [flagFilter, setFlagFilter] = useState(null); // 'admin' | 'requester' | null
@@ -971,31 +1216,31 @@
         try { await updateDoc(reqDoc(id), { adminMemo }); addToast("메모를 저장했습니다.", "success"); }
         catch (e) { addToast("메모 저장 실패", "error"); }
       };
-      const openEdit = (req) => { setEditing(req); setEditForm(toFormState(req)); };
+      const openEdit = (req) => { setEditing(req); setEditForm(toFormState(req, cfg)); };
       const saveEdit = async () => {
-        const err = validateForm(editForm);
+        const err = validateForm(editForm, cfg);
         if (err) { addToast(err, "error"); return; }
-        const data = fromFormState(editForm);
         const cur = requests.find(r => r.id === editing.id) || editing;
-        const changed = diffFields(cur, data);
-        if (changed.length === 0) { setEditing(null); addToast("변경된 내용이 없습니다.", "info"); return; }
+        const prep = prepareEdit(cur, editForm, cfg);
+        if (prep.changed.length === 0) { setEditing(null); addToast("변경된 내용이 없습니다.", "info"); return; }
         setSaving(true);
         try {
-          await updateDoc(reqDoc(editing.id), { ...data, updatedAt: serverTimestamp(), adminEditedAt: serverTimestamp(), adminEditedFields: changed, adminEditAck: false });
-          addToast(`요청 내용을 수정했습니다. (${changed.join(', ')})`, "success");
+          await commitEdit(reqDoc(editing.id), cur, editForm, user.uid, prep, { adminEditedAt: serverTimestamp(), adminEditedFields: prep.changed, adminEditAck: false });
+          addToast(`요청 내용을 수정했습니다. (${prep.changed.join(', ')})`, "success");
           setEditing(null);
         } catch (e) { console.error(e); addToast("수정에 실패했습니다.", "error"); }
         finally { setSaving(false); }
       };
       const confirmDelete = async () => {
-        try { await deleteDoc(reqDoc(deleteTarget.id)); addToast("요청이 삭제되었습니다.", "success"); }
+        try { await deleteDoc(reqDoc(deleteTarget.id)); cleanupAttachments(deleteTarget.attachments); addToast("요청이 삭제되었습니다.", "success"); }
         catch (e) { addToast("삭제 실패", "error"); }
         setDeleteTarget(null);
       };
 
       const exportCsv = () => {
-        const head = ['방송일', '시작', '종료', '상태', '부서', '담당자', '연락처', '방송내용', '대상', '장소', '방송형태', '준비물', '멘트', '자료링크', '비고', '관리자메모'];
-        const rows = filtered.map(r => [r.broadcastDate, r.startTime, r.endTime, r.status, r.department, r.requester, r.contact, r.content, r.audience, r.location, r.broadcastType, (r.equipment || []).join('/'), r.scriptType === '직접작성' ? r.customScript : r.scriptType, r.materialLink, r.remarks, r.adminMemo]);
+        const csvFields = cfg.fields.filter(fd => fd.type !== 'date' && fd.type !== 'time' && (fd.enabled || filtered.some(r => hasVal(r, fd))));
+        const head = ['방송일', '시작', '종료', '상태', ...csvFields.map(fd => fd.label), '관리자메모'];
+        const rows = filtered.map(r => [r.broadcastDate, r.startTime, r.endTime, r.status, ...csvFields.map(fd => csvVal(r, fd)), r.adminMemo]);
         const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
         const csv = '\uFEFF' + [head, ...rows].map(r => r.map(esc).join(',')).join('\r\n');
         const a = document.createElement('a');
@@ -1104,7 +1349,7 @@
                     <RequestRow key={req.id} req={req} expanded={expandedId === req.id}
                       onToggle={() => setExpandedId(expandedId === req.id ? null : req.id)}
                       hasConflict={conflictIds.has(req.id)}
-                      onStatus={updateStatus} onEdit={openEdit} onDelete={setDeleteTarget} onMemo={saveMemo} onAck={ackReview} onAckAdmin={ackAdminEdit} />
+                      onStatus={updateStatus} onEdit={openEdit} onDelete={setDeleteTarget} onMemo={saveMemo} onAck={ackReview} onAckAdmin={ackAdminEdit} addToast={addToast} />
                   ))}
                 </ul>
               )}
@@ -1114,7 +1359,7 @@
           {editing && (
             <Modal title="요청 내용 수정" onClose={() => setEditing(null)} wide>
               <div className="p-5 sm:p-6 bg-stone-50/60 max-h-[70vh] overflow-y-auto">
-                <FormFields data={editForm} setData={setEditForm} requests={requests} excludeId={editing.id} />
+                <FieldGrid data={editForm} setData={setEditForm} requests={requests} excludeId={editing.id} cols="narrow" onWarn={m => addToast(m, "error")} />
               </div>
               <div className="flex justify-end gap-2 px-6 py-4 border-t border-stone-100">
                 <button onClick={() => setEditing(null)} className={btnGhost}>취소</button>
@@ -1141,9 +1386,199 @@
     }
 
     // ==========================================
+    // 관리자 설정: 신청서 항목 편집
+    // ==========================================
+    function OptionsEditor({ value, onChange }) {
+      const [text, setText] = useState(value.join('\n'));
+      return (
+        <textarea
+          rows={Math.min(10, Math.max(3, value.length + 1))}
+          value={text}
+          onChange={e => { setText(e.target.value); onChange(e.target.value.split('\n').map(s => s.trim()).filter(Boolean)); }}
+          placeholder={'한 줄에 선택지 하나씩 적어주세요'}
+          className={`${cInput} resize-y`}
+        />
+      );
+    }
+
+    function FormSettings({ cfg, addToast }) {
+      const clone = c => JSON.parse(JSON.stringify(c));
+      const [draft, setDraft] = useState(() => clone(cfg));
+      const [resetN, setResetN] = useState(0);
+      const [openKey, setOpenKey] = useState(null);
+      const [saving, setSaving] = useState(false);
+      const [newType, setNewType] = useState('text');
+      const cfgSig = JSON.stringify(cfg);
+      const lastSig = useRef(cfgSig);
+      useEffect(() => {
+        if (cfgSig !== lastSig.current) { lastSig.current = cfgSig; setDraft(clone(cfg)); setResetN(n => n + 1); }
+      }, [cfgSig]);
+      const dirty = JSON.stringify(draft) !== cfgSig;
+
+      const settingsDoc = id => doc(db, 'artifacts', appId, 'public', 'data', 'settings', id);
+      const setTop = (k, v) => setDraft(d => ({ ...d, [k]: v }));
+      const updateField = (key, patch) => setDraft(d => ({ ...d, fields: d.fields.map(f => f.key === key ? { ...f, ...patch } : f) }));
+      const move = (idx, dir) => setDraft(d => {
+        const a = [...d.fields]; const j = idx + dir;
+        if (j < 0 || j >= a.length) return d;
+        [a[idx], a[j]] = [a[j], a[idx]];
+        return { ...d, fields: a };
+      });
+      const changeType = (f, type) => {
+        const patch = { type };
+        if (['select', 'radio', 'multi'].includes(type) && (!f.options || f.options.length === 0)) patch.options = ['선택1', '선택2'];
+        if (type === 'multi') patch.allowOther = false;
+        updateField(f.key, patch);
+        if (patch.options) setResetN(n => n + 1);
+      };
+      const addField = () => {
+        const key = 'x_' + Date.now().toString(36);
+        const isChoice = ['select', 'radio', 'multi'].includes(newType);
+        setDraft(d => ({ ...d, fields: [...d.fields, { ...baseField, key, custom: true, label: '새 항목', type: newType, options: isChoice ? ['선택1', '선택2'] : [] }] }));
+        setOpenKey(key);
+      };
+      const removeField = (f) => {
+        if (!window.confirm(`'${f.label}' 항목을 삭제할까요?\n이미 접수된 요청에 적힌 값은 남아 있지만 화면에는 표시되지 않습니다.`)) return;
+        setDraft(d => ({ ...d, fields: d.fields.filter(x => x.key !== f.key) }));
+      };
+      const resetAll = () => {
+        if (!window.confirm('신청서 항목을 처음 상태로 되돌릴까요?\n(저장 버튼을 눌러야 실제로 적용됩니다)')) return;
+        setDraft(clone(DEFAULT_CONFIG)); setResetN(n => n + 1); setOpenKey(null);
+      };
+      const save = async () => {
+        for (const f of draft.fields) {
+          if (!String(f.label || '').trim()) return addToast("항목 제목을 비워둘 수 없습니다.", "error");
+          if (['select', 'radio', 'multi'].includes(f.type) && f.enabled && (f.options || []).length === 0 && !(f.allowOther && f.type !== 'multi'))
+            return addToast(`'${f.label}' 항목에 선택지를 한 개 이상 입력해주세요.`, "error");
+        }
+        setSaving(true);
+        try {
+          await setDoc(settingsDoc('formConfig'), { ...persistableConfig(draft), updatedAt: serverTimestamp() });
+          addToast("신청서 항목 설정을 저장했습니다. 신청 화면에 바로 반영됩니다.", "success");
+        } catch (e) { console.error(e); addToast("저장에 실패했습니다.", "error"); }
+        finally { setSaving(false); }
+      };
+
+      const isChoice = f => ['select', 'radio', 'multi'].includes(f.type);
+      const smallInput = `${cInput}`;
+
+      return (
+        <div className="bg-white rounded-2xl border border-stone-200/70 p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="font-bold text-stone-800 flex items-center gap-2"><Settings className="w-4 h-4 text-sage-600" />신청서 항목 설정</h3>
+              <p className="text-sm text-stone-500 mt-1">신청서에 보이는 제목, 입력 형태(콤보박스·선택형 등), 선택지, 필수 여부, 순서를 바꿀 수 있습니다. 저장하면 신청 화면에 바로 적용됩니다.</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {dirty && <span className="text-xs font-semibold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full">저장 안 된 변경 있음</span>}
+              <button type="button" onClick={save} disabled={saving || !dirty} className={btnPrimary}><Save className="w-4 h-4" />{saving ? '저장 중...' : '설정 저장'}</button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <CField label="사이트 이름 (맨 위 왼쪽)"><input type="text" value={draft.siteTitle} onChange={e => setTop('siteTitle', e.target.value)} className={smallInput} /></CField>
+            <CField label="신청서 제목"><input type="text" value={draft.formTitle} onChange={e => setTop('formTitle', e.target.value)} className={smallInput} /></CField>
+            <CField label="신청서 안내 문구"><input type="text" value={draft.formSubtitle} onChange={e => setTop('formSubtitle', e.target.value)} className={smallInput} /></CField>
+          </div>
+
+          <ul className="space-y-2">
+            {draft.fields.map((f, idx) => {
+              const open = openKey === f.key;
+              const types = f.types || FLEX;
+              return (
+                <li key={f.key} className={`rounded-xl border ${open ? 'border-sage-300 shadow-sm' : 'border-stone-200'} ${f.enabled ? 'bg-white' : 'bg-stone-50'}`}>
+                  <div className="flex items-center gap-2 px-3 py-2.5">
+                    <div className="flex flex-col shrink-0">
+                      <button type="button" onClick={() => move(idx, -1)} disabled={idx === 0} title="위로" className="p-0.5 rounded text-stone-400 hover:text-sage-700 disabled:opacity-25"><ArrowUp className="w-4 h-4" /></button>
+                      <button type="button" onClick={() => move(idx, 1)} disabled={idx === draft.fields.length - 1} title="아래로" className="p-0.5 rounded text-stone-400 hover:text-sage-700 disabled:opacity-25"><ArrowDown className="w-4 h-4" /></button>
+                    </div>
+                    <button type="button" onClick={() => setOpenKey(open ? null : f.key)} className="flex-1 min-w-0 text-left">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className={`font-semibold text-sm ${f.enabled ? 'text-stone-800' : 'text-stone-400'}`}>{f.label || '(제목 없음)'}</span>
+                        <span className="px-2 py-0.5 rounded-full text-[11px] bg-stone-100 text-stone-500">{TYPE_LABEL[f.type]}</span>
+                        {f.required && <span className="px-2 py-0.5 rounded-full text-[11px] bg-rose-50 text-rose-600">필수</span>}
+                        {!f.enabled && <span className="px-2 py-0.5 rounded-full text-[11px] bg-stone-200 text-stone-500">숨김</span>}
+                        {f.custom && <span className="px-2 py-0.5 rounded-full text-[11px] bg-sage-100 text-sage-700">추가한 항목</span>}
+                      </div>
+                      {isChoice(f) && f.options.length > 0 && <p className="text-xs text-stone-400 mt-0.5 truncate">{f.options.join(' · ')}{f.allowOther && f.type !== 'multi' ? ' · 기타(직접 입력)' : ''}</p>}
+                    </button>
+                    <label className={`inline-flex items-center gap-1.5 text-xs shrink-0 ${f.core ? 'text-stone-300' : 'text-stone-600 cursor-pointer'}`} title={f.core ? '꼭 필요한 항목이라 숨길 수 없습니다' : ''}>
+                      <input type="checkbox" checked={f.enabled} disabled={f.core} onChange={e => updateField(f.key, { enabled: e.target.checked })} className="rounded border-stone-300 text-sage-600" />표시
+                    </label>
+                    <button type="button" onClick={() => setOpenKey(open ? null : f.key)} className="p-1 rounded text-stone-400 hover:text-stone-600 shrink-0">{open ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}</button>
+                  </div>
+
+                  {open && (
+                    <div className="px-4 pb-4 pt-2 border-t border-stone-100 grid grid-cols-1 sm:grid-cols-2 gap-3 fade-in">
+                      <CField label="항목 제목" className="sm:col-span-2">
+                        <input type="text" value={f.label} onChange={e => updateField(f.key, { label: e.target.value })} className={smallInput} />
+                      </CField>
+                      <CField label="입력 형태">
+                        {types.length > 1
+                          ? <select value={f.type} onChange={e => changeType(f, e.target.value)} className={smallInput}>{types.map(t => <option key={t} value={t}>{TYPE_LABEL[t]}</option>)}</select>
+                          : <p className="text-sm text-stone-500 px-1 py-2">{TYPE_LABEL[f.type]}</p>}
+                      </CField>
+                      <CField label="칸 너비 (PC 화면 기준)">
+                        <select value={f.span} onChange={e => updateField(f.key, { span: Number(e.target.value) })} className={smallInput}>
+                          {[1, 2, 3, 4].map(n => <option key={n} value={n}>{SPAN_LABEL[n]}</option>)}
+                        </select>
+                      </CField>
+                      <div className="sm:col-span-2 flex flex-wrap items-center gap-x-6 gap-y-2">
+                        <label className={`inline-flex items-center gap-2 text-sm ${f.core ? 'text-stone-300' : 'text-stone-700 cursor-pointer'}`}>
+                          <input type="checkbox" checked={f.required} disabled={f.core} onChange={e => updateField(f.key, { required: e.target.checked })} className="rounded border-stone-300 text-sage-600" />필수 입력 항목으로 지정
+                        </label>
+                        {(f.type === 'select' || f.type === 'radio') && (
+                          <label className="inline-flex items-center gap-2 text-sm text-stone-700 cursor-pointer">
+                            <input type="checkbox" checked={f.allowOther} onChange={e => updateField(f.key, { allowOther: e.target.checked })} className="rounded border-stone-300 text-sage-600" />'기타(직접 입력)' 선택지 추가
+                          </label>
+                        )}
+                      </div>
+                      {(f.type === 'text' || f.type === 'textarea' || f.type === 'links') && (
+                        <CField label="입력 칸 안내 글씨 (예시 문구)" className="sm:col-span-2">
+                          <input type="text" value={f.placeholder || ''} onChange={e => updateField(f.key, { placeholder: e.target.value })} className={smallInput} />
+                        </CField>
+                      )}
+                      {isChoice(f) && (
+                        <CField label="선택지 (한 줄에 하나씩)" className="sm:col-span-2">
+                          <OptionsEditor key={`${f.key}-${resetN}`} value={f.options} onChange={opts => updateField(f.key, { options: opts })} />
+                        </CField>
+                      )}
+                      {f.type === 'file' && (
+                        <>
+                          <CField label="최대 첨부 개수"><input type="number" min={1} max={10} value={f.maxCount} onChange={e => updateField(f.key, { maxCount: Math.min(10, Math.max(1, Number(e.target.value) || 1)) })} className={smallInput} /></CField>
+                          <CField label="파일 하나당 최대 용량 (MB)"><input type="number" min={1} max={10} value={f.maxMB} onChange={e => updateField(f.key, { maxMB: Math.min(10, Math.max(1, Number(e.target.value) || 1)) })} className={smallInput} /></CField>
+                        </>
+                      )}
+                      {f.type === 'script' && <p className="sm:col-span-2 text-xs text-stone-400">선택지는 '필요없음 / 기본양식 / 직접작성'으로 고정되어 있습니다. 제목과 표시 여부만 바꿀 수 있습니다.</p>}
+                      {f.custom && (
+                        <div className="sm:col-span-2 flex justify-end">
+                          <button type="button" onClick={() => removeField(f)} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium text-rose-600 hover:bg-rose-50 transition"><Trash2 className="w-4 h-4" />이 항목 삭제</button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <div className="flex items-center gap-2">
+              <select value={newType} onChange={e => setNewType(e.target.value)} className="text-sm rounded-lg border border-stone-200 bg-white px-2.5 py-2">
+                {FLEX.map(t => <option key={t} value={t}>{TYPE_LABEL[t]}</option>)}
+              </select>
+              <button type="button" onClick={addField} className={btnGhost}><Plus className="w-4 h-4" />새 항목 추가</button>
+            </div>
+            <button type="button" onClick={resetAll} className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm text-stone-500 hover:bg-stone-100 transition"><RotateCcw className="w-4 h-4" />처음 설정으로 되돌리기</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ==========================================
     // 관리자 설정
     // ==========================================
-    function AdminSettings({ addToast, currentPassword, notifyEmail }) {
+    function AdminSettings({ addToast, currentPassword, notifyEmail, cfg }) {
       const [oldPw, setOldPw] = useState('');
       const [newPw, setNewPw] = useState('');
       const [confirmPw, setConfirmPw] = useState('');
@@ -1175,8 +1610,10 @@
       };
 
       return (
-        <div className="max-w-xl mx-auto space-y-5 fade-in">
+        <div className="max-w-3xl mx-auto space-y-5 fade-in">
           <h2 className="text-2xl font-bold text-stone-800 flex items-center gap-2"><Settings className="w-6 h-6 text-sage-600" />관리자 설정</h2>
+
+          <FormSettings cfg={cfg} addToast={addToast} />
 
           <form onSubmit={saveEmail} className="bg-white rounded-2xl border border-stone-200/70 p-6 space-y-4">
             <h3 className="font-bold text-stone-800 flex items-center gap-2"><Mail className="w-4 h-4 text-sage-600" />알림 메일 주소</h3>
@@ -1209,6 +1646,7 @@
       const [isAdmin, setIsAdmin] = useState(false);
       const [adminPassword, setAdminPassword] = useState('admin');
       const [notifyEmail, setNotifyEmail] = useState(DEFAULT_NOTIFY_EMAIL);
+      const [cfg, setCfg] = useState(DEFAULT_CONFIG);
       const [toasts, setToasts] = useState([]);
       const [isMenuOpen, setIsMenuOpen] = useState(false);
       const [showLoginModal, setShowLoginModal] = useState(false);
@@ -1266,6 +1704,8 @@
           setAdminPassword(authDoc?.data().password || 'admin');
           const notifyDoc = snapshot.docs.find(d => d.id === 'notify');
           setNotifyEmail(notifyDoc?.data().email || DEFAULT_NOTIFY_EMAIL);
+          const cfgDoc = snapshot.docs.find(d => d.id === 'formConfig');
+          setCfg(normalizeConfig(cfgDoc ? cfgDoc.data() : null));
         });
 
         const unsubProfile = onSnapshot(collection(db, 'artifacts', appId, 'users', user.uid, 'profile'), (snapshot) => {
@@ -1277,8 +1717,8 @@
 
       const pendingCount = requests.filter(r => r.status === '대기중').length;
       useEffect(() => {
-        document.title = `${isAdmin && pendingCount > 0 ? `(${pendingCount}) ` : ''}영파여자중학교 방송요청 시스템`;
-      }, [isAdmin, pendingCount]);
+        document.title = `${isAdmin && pendingCount > 0 ? `(${pendingCount}) ` : ''}${cfg.siteTitle} 시스템`;
+      }, [isAdmin, pendingCount, cfg.siteTitle]);
 
       const handleLoginClick = () => { setLoginIdInput(''); setLoginPwInput(''); setShowLoginModal(true); setIsMenuOpen(false); };
 
@@ -1322,13 +1762,14 @@
       const mTabCls = (v) => `block w-full text-left px-3 py-2.5 rounded-lg text-base font-medium ${view === v ? 'bg-sage-100 text-sage-800' : 'text-stone-600 hover:bg-stone-50'}`;
 
       return (
+        <CfgCtx.Provider value={cfg}>
         <div className="min-h-screen font-sans text-stone-800">
           <nav className="bg-white/85 backdrop-blur border-b border-stone-200/70 sticky top-0 z-40">
             <div className="max-w-6xl mx-auto px-4 sm:px-6">
               <div className="flex justify-between h-16 items-center">
                 <button className="flex items-center gap-2.5" onClick={() => setView('form')}>
                   <span className="w-9 h-9 rounded-xl bg-sage-600 text-white flex items-center justify-center"><Mic className="h-5 w-5" /></span>
-                  <span className="font-bold text-[17px] text-stone-800 tracking-tight">영파여자중학교 방송요청</span>
+                  <span className="font-bold text-[17px] text-stone-800 tracking-tight">{cfg.siteTitle}</span>
                 </button>
 
                 <div className="hidden sm:flex items-center gap-1">
@@ -1372,8 +1813,8 @@
 
           <main className={`max-w-6xl mx-auto px-4 sm:px-6 pb-16 ${view === 'form' ? 'py-5' : 'py-8'}`}>
             {view === 'form' && <RequestForm addToast={addToast} user={user} requests={requests} notifyEmail={notifyEmail} />}
-            {view === 'dashboard' && isAdmin && <AdminDashboard requests={requests} addToast={addToast} />}
-            {view === 'settings' && isAdmin && <AdminSettings addToast={addToast} currentPassword={adminPassword} notifyEmail={notifyEmail} />}
+            {view === 'dashboard' && isAdmin && <AdminDashboard requests={requests} addToast={addToast} user={user} />}
+            {view === 'settings' && isAdmin && <AdminSettings addToast={addToast} currentPassword={adminPassword} notifyEmail={notifyEmail} cfg={cfg} />}
 
             {view !== 'form' && !isAdmin && (
               <div className="text-center py-24">
@@ -1410,6 +1851,7 @@
             ))}
           </div>
         </div>
+        </CfgCtx.Provider>
       );
     }
 
